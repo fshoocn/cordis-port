@@ -1,49 +1,24 @@
-"""Infrastructure: ``DisposableList``, ``symbols``, ``Tracker`` and traceables.
+"""基础设施：符号表、追踪代理、错误工具（port of ``packages/core/src/utils.ts``）。
 
-Python port of the official ``packages/core/src/utils.ts``.  JavaScript's
-``Proxy`` / ``Symbol`` / prototype chain have no direct Python equivalent, so
-this module emulates them:
+JavaScript 的 ``Symbol`` / ``Proxy`` / 原型链在 Python 中没有直接对应物，本模块负责模拟：
 
-* ``Symbol.for(name)`` -> the singleton :class:`_Symbol` (same name, same object);
-* ``obj[symbols.x]`` -> :func:`set_symbol` / :func:`get_symbol`.  Plain objects
-  use the ``_cordis_<name>`` attribute slot; objects exposing ``__get_symbol__``
-  (such as ``Context``) handle it themselves;
-* ``new Proxy(value, handler)`` -> :class:`_TraceableProxy`;
-* prototype chain (``Object.create``) -> the ``__proto__`` link read by
-  :func:`get_symbol`.
+* ``Symbol.for(name)`` → 全局单例 :class:`_Symbol`（同名同对象）；``Symbol(name)`` → :func:`_new_symbol`；
+* ``obj[symbols.x]`` → :func:`set_symbol` / :func:`get_symbol` / :func:`has_symbol`；
+* ``Object.create(proto)`` → :class:`ProtoDict` 或对象的 ``__proto__`` 链接；
+* ``new Proxy(value, handler)`` → :class:`_TraceableProxy`（追踪代理）与 :class:`_PropsProxy`（属性覆盖代理）。
 
-中文说明
---------
-本模块是整个 cordis 移植层的「地基」，用 Python 模拟 JavaScript 的若干语言特性：
-
-============================  ==========================================
-JavaScript 特性               本模块的模拟方式
-============================  ==========================================
-``Symbol.for(name)``          :class:`_Symbol` 单例（同名必得同一对象）
-``obj[symbols.x]``            :func:`set_symbol` / :func:`get_symbol`
-``new Proxy(value, handler)`` :class:`_TraceableProxy` / :class:`_PropsProxy`
-``Object.create(proto)``      记录 ``__proto__`` 链接的 :class:`ProtoDict`
-``WeakMap`` 引用计数删除        :class:`DisposableList`
-============================  ==========================================
-
-其中最重要的两个概念：
-
-* **符号（symbol）槽位**：Python 对象没有「符号键」，因此统一把
-  ``obj[symbols.foo]`` 读写为 ``obj._cordis_cordis_foo`` 形式的属性；实现了
-  ``__get_symbol__`` / ``__set_symbol__`` 的对象（如 ``Context``、``Service``）
-  可以自定义该行为。
-* **原型链**：Python 的类继承无法表达「运行期给实例挂原型」，于是用
-  ``__proto__`` 属性 + :func:`get_symbol` 的循环上溯来模拟，``isolate`` 与
-  ``intercept`` 的分层覆盖正是基于它实现的。
+其余工具与官方一一对应：:class:`ValidationError`、:func:`try_awaitable`、
+:func:`compose_error`、:func:`format_error`、:func:`build_stack`、:class:`SuppressedError`。
 """
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 import traceback
 from collections.abc import Awaitable, Callable, Iterator
 from dataclasses import dataclass
-from typing import Any, NoReturn, TypeVar, cast
+from typing import Any, NoReturn, TypeGuard, TypeVar, cast
 from weakref import WeakKeyDictionary
 
 _MISSING = object()
@@ -52,53 +27,37 @@ ResultT = TypeVar("ResultT")
 
 
 class DisposableList[T]:
-    """Port of TS ``DisposableList<T extends WeakKey>``.
+    """有序的销毁函数列表（保留自早期移植的辅助容器）。
 
-    TS uses ``Map<number, T>`` plus ``WeakMap<T, number>`` for O(1) deletion.
-    ``WeakKeyDictionary`` only accepts weak-referenceable keys, so a fallback
-    ``id()``-keyed dict keeps a strong reference for the rest.
-
-    Python 说明：
-    官方用自增序号做插入顺序、用 ``WeakMap`` 做「值 → 序号」的反查以支持 O(1)
-    删除。本实现保留同样的结构：
-
-    * ``_map``：``序号 -> 值``，保证遍历顺序即插入顺序；
-    * ``_weak``：``值 -> 序号``，弱引用，可被弱引用的对象走这条路；
-    * ``_strong``：不可弱引用的对象（如 ``list`` 的子类）退化为 ``id()`` 强引用。
-
-    ``clear()`` 返回的是「逆序」的值列表——这与官方的卸载顺序一致：后注册的
-    先销毁，避免销毁时依赖已被移除的兄弟资源。
+    * ``push`` 追加并返回可幂等的删除函数（重复调用返回 ``False``）；
+    * ``delete`` 按值删除；
+    * ``clear`` 清空并**逆序**返回（与卸载时「后注册先销毁」的顺序一致）。
     """
 
     def __init__(self) -> None:
-        self._sn: int = 0
+        self._sn = 0
         self._map: dict[int, T] = {}
-        self._weak: WeakKeyDictionary[T, int] = WeakKeyDictionary()
+        self._weak: WeakKeyDictionary[Any, int] = WeakKeyDictionary()
         self._strong: dict[int, T] = {}
 
     @property
     def length(self) -> int:
-        """元素个数（对应官方 ``list.length``）。"""
         return len(self._map)
 
     def __len__(self) -> int:
-        return self.length
+        return len(self._map)
 
     def _remember(self, value: T, serial: int) -> None:
-        """记录「值 → 序号」反查；不可弱引用时退化为强引用字典。"""
         try:
-            self._weak[value] = serial
+            self._weak[value] = serial  # type: ignore[index]
         except TypeError:
             self._strong[id(value)] = value
 
     def _recall(self, value: T) -> int | None:
-        """由值反查序号；找不到返回 ``None``。"""
         try:
-            serial = self._weak.get(value)
+            serial = self._weak.get(value)  # type: ignore[arg-type]
             return None if serial is None else serial
         except TypeError:
-            # 不可弱引用：先确认 id 对应的是同一个对象（防止 id 复用误判），
-            # 再线性扫描拿到真正序号
             if self._strong.get(id(value)) is not value:
                 return None
             for serial, item in self._map.items():
@@ -107,7 +66,6 @@ class DisposableList[T]:
             return None
 
     def push(self, value: T) -> Callable[[], bool]:
-        """追加一个元素，返回可幂等的删除函数（重复调用返回 ``False``）。"""
         self._sn += 1
         serial = self._sn
         self._map[serial] = value
@@ -120,14 +78,6 @@ class DisposableList[T]:
         return dispose
 
     def unshift(self, value: T) -> Callable[[], bool]:
-        """Insert at the front, preserving the ordering ``clear()`` relies on.
-
-        The official ``DisposableList`` exposes only ``push``; ``events`` needs a
-        prepend for private ``internal/update`` hooks, so it is added here.
-
-        注意：为保证 ``clear()`` 的「后进先出」语义不被破坏，这里采用
-        「清空后重放」的方式实现头插，而非直接改内部字典顺序。
-        """
         previous = self.clear()
         dispose = self.push(value)
         for item in previous:
@@ -135,7 +85,6 @@ class DisposableList[T]:
         return dispose
 
     def delete(self, value: T) -> bool:
-        """按值删除；成功返回 ``True``。"""
         serial = self._recall(value)
         if serial is None:
             return False
@@ -143,7 +92,6 @@ class DisposableList[T]:
         return self._map.pop(serial, _MISSING) is not _MISSING
 
     def clear(self) -> list[T]:
-        """清空并逆序返回所有元素（供卸载时按「后进先出」顺序处理）。"""
         values = list(self._map.values())
         self._map.clear()
         self._weak = WeakKeyDictionary()
@@ -158,12 +106,44 @@ class DisposableList[T]:
         return repr(list(self))
 
 
-class _Symbol:
-    """Equivalent of ``Symbol.for(name)``: same name always yields same object.
+class OrderedSet[T]:
+    """按插入顺序遍历的集合（对应 JS ``Set`` 的迭代顺序语义）。"""
 
-    与 JS 的 ``Symbol.for`` 语义一致：全局注册表保证同名符号是同一对象，
-    可以用 ``is`` 比较，也可安全地作为字典键。
-    """
+    __slots__ = ("_data",)
+
+    def __init__(self, iterable: Any = ()) -> None:
+        self._data: dict[T, None] = dict.fromkeys(iterable)
+
+    def add(self, item: T) -> None:
+        self._data[item] = None
+
+    def discard(self, item: T) -> None:
+        self._data.pop(item, None)
+
+    def remove(self, item: T) -> None:
+        del self._data[item]
+
+    def clear(self) -> None:
+        self._data.clear()
+
+    def __contains__(self, item: object) -> bool:
+        return item in self._data
+
+    def __iter__(self) -> Iterator[T]:
+        return iter(self._data)
+
+    def __len__(self) -> int:
+        return len(self._data)
+
+    def __bool__(self) -> bool:
+        return bool(self._data)
+
+    def __repr__(self) -> str:
+        return f"OrderedSet({list(self._data)!r})"
+
+
+class _Symbol:
+    """``Symbol.for(name)`` 的等价物：同名符号全局唯一。"""
 
     __slots__ = ("name",)
 
@@ -177,12 +157,10 @@ class _Symbol:
         return self.name
 
 
-# 全局符号注册表：名字 -> 单例符号
 _symbol_registry: dict[str, _Symbol] = {}
 
 
 def _symbol_for(name: str) -> _Symbol:
-    """对应 ``Symbol.for(name)``：同名复用同一对象。"""
     symbol = _symbol_registry.get(name)
     if symbol is None:
         symbol = _Symbol(name)
@@ -191,11 +169,7 @@ def _symbol_for(name: str) -> _Symbol:
 
 
 def _new_symbol(name: str) -> _Symbol:
-    """Create a fresh symbol, equivalent to JavaScript ``Symbol(name)``.
-
-    对应 JS 的 ``Symbol(name)``（非注册表版本）：每次调用都生成新对象，
-    因此在 ``interface`` 比较中天然唯一——这正是服务隔离所需的性质。
-    """
+    """对应 JS 的 ``Symbol(name)``：每次调用生成全新对象，可用作服务隔离键。"""
     return _Symbol(name)
 
 
@@ -203,111 +177,154 @@ _SERVICE_PREFIX = "cordis.service."
 
 
 def service_symbol(name: str) -> _Symbol:
-    """Symbol key created by ``ReflectService.provide`` (``Symbol(name)``).
-
-    为服务名生成唯一键；前缀让调试时一眼看出它来自 ``provide``。
-    """
+    """为服务名生成隔离键（对应官方 ``Symbol(name)``）。"""
     return _new_symbol(_SERVICE_PREFIX + name)
 
 
 class _Symbols:
-    """Mirrors the official ``symbols`` object one-to-one.
-
-    一一对应官方 ``symbols`` 常量表。按用途分为四组：内部机制、上下文协议、
-    服务协议、以及 ``Context.is`` 类型协议。
-    """
+    """一一对应官方 ``symbols`` 常量表。"""
 
     # internal symbols —— 内部机制
-    shadow = _symbol_for("cordis.shadow")          # 定义点（def site）上下文
-    caller = _symbol_for("cordis.caller")          # 调用方上下文
-    receiver = _symbol_for("cordis.receiver")      # 属性访问的接收者
-    original = _symbol_for("cordis.original")      # 追踪代理背后的原始对象
-    decorator = _symbol_for("cordis.decorator")    # 装饰器元数据（如 @Inject）
-    initHooks = _symbol_for("cordis.initHooks")    # 实例初始化钩子列表
-    checkProto = _symbol_for("cordis.checkProto")  # 标记 inject 已走原型合并
+    shadow = _symbol_for("cordis.shadow")
+    caller = _symbol_for("cordis.caller")
+    receiver = _symbol_for("cordis.receiver")
+    original = _symbol_for("cordis.original")
+    decorator = _symbol_for("cordis.decorator")
+    initHooks = _symbol_for("cordis.initHooks")
+    checkProto = _symbol_for("cordis.checkProto")
 
     # context symbols —— 上下文协议
-    root = _symbol_for("cordis.root")              # 根上下文（避免 root 命名冲突）
-    effect = _symbol_for("cordis.effect")          # 副作用元信息（EffectMeta）
-    filter = _symbol_for("cordis.filter")          # 事件过滤协议
-    isolate = _symbol_for("cordis.isolate")        # 隔离层（服务可见性边界）
-    intercept = _symbol_for("cordis.intercept")    # 拦截层（配置覆盖）
+    root = _symbol_for("cordis.root")
+    filter = _symbol_for("cordis.filter")
+    isolate = _symbol_for("cordis.isolate")
+    intercept = _symbol_for("cordis.intercept")
+    events = _symbol_for("cordis.events")
+    services = _symbol_for("cordis.services")
+    components = _symbol_for("cordis.components")
 
     # service symbols —— 服务协议
-    init = _symbol_for("cordis.init")                          # 服务初始化
-    check = _symbol_for("cordis.check")                        # 服务可用性检查
-    metadata = _symbol_for("cordis.metadata")                  # 服务元数据（拦截配置）
-    invoke = _symbol_for("cordis.invoke")                      # 可调用服务入口
-    extend = _symbol_for("cordis.extend")                      # 服务视图派生
-    tracker = _symbol_for("cordis.tracker")                    # 追踪器
-    mergeIntercept = _symbol_for("cordis.mergeIntercept")      # 拦截配置合并
-    resolveIntercept = _symbol_for("cordis.resolveIntercept")  # 拦截配置解析
+    init = _symbol_for("cordis.init")
+    check = _symbol_for("cordis.check")
+    invoke = _symbol_for("cordis.invoke")
+    metadata = _symbol_for("cordis.metadata")
+    extend = _symbol_for("cordis.extend")
+    tracker = _symbol_for("cordis.tracker")
+    mergeIntercept = _symbol_for("cordis.mergeIntercept")
+    resolveIntercept = _symbol_for("cordis.resolveIntercept")
 
-    # `Context.is` protocol symbol (`Symbol.for('cordis.is')`)
-    is_context = _symbol_for("cordis.is")  # 类型判断协议（``Context.is``）
+    # ``Context.is`` 类型协议（``Symbol.for('cordis.is')``）
+    is_context = _symbol_for("cordis.is")
 
 
-#: 全局符号表，使用处形如 ``symbols.tracker``
 symbols = _Symbols()
 
 
 @dataclass
 class Tracker:
-    """Port of TS ``interface Tracker``.
-
-    追踪器：描述「如何从一个对象追踪到它所属的上下文/服务」。
+    """Port of ``interface Tracker``：描述如何从对象追踪回上下文。
 
     字段:
-        associate: 关联的服务名。访问 ``ctx['服务名.成员']`` 时，若命中该服务的
-            ``props``，会带 ``receiver`` 转发到该服务（见 ``_TraceableProxy``）。
-        property: 该对象持有上下文时所用的属性名（通常是 ``ctx`` 或 ``fiber``）。
-        no_shadow: 为 ``True`` 时不创建 shadow 上下文（用于无需区分定义点的对象，
-            如 ``Context`` 自身、事件服务）。
+        associate: 关联服务名。访问 ``ctx.foo.bar`` 时若存在 ``foo:bar`` 服务，
+            会把访问转发给它。
+        property: 对象持有上下文所用的属性名（通常是 ``ctx``）。
+        no_shadow: 为 ``True`` 时不创建 shadow 上下文（如 Registry / EventEmitter）。
     """
 
     associate: str | None = None
     property: str | None = None
     no_shadow: bool = False
 
+    def __getattr__(self, name: str) -> Any:
+        if name == "noShadow":
+            return self.no_shadow
+        raise AttributeError(name)
+
+
+class ValidationError(TypeError):
+    """Port of ``ValidationError``：Standard Schema 校验失败。"""
+
+    name = "ValidationError"
+
+    def __init__(
+        self,
+        issues: Any,
+        message: str = "invalid config",
+    ) -> None:
+        self.issues = list(issues) if isinstance(issues, (list, tuple)) else [issues]
+        lines: list[str] = []
+        for issue in self.issues:
+            text = _issue_message(issue)
+            path = _issue_path(issue)
+            if path:
+                lines.append(f"  - {text} (at {self.format_path(path)})")
+            else:
+                lines.append(f"  - {text}")
+        super().__init__(f"{message}:\n" + "\n".join(lines))
+
+    @staticmethod
+    def normalize_path(path: Any = None) -> list[Any]:
+        segments = []
+        for segment in path or []:
+            if isinstance(segment, dict):
+                segments.append(segment.get("key", segment))
+            else:
+                segments.append(getattr(segment, "key", segment))
+        return segments
+
+    @classmethod
+    def format_path(cls, path: Any = None) -> str:
+        return ".".join(str(part) for part in cls.normalize_path(path))
+
+    @classmethod
+    def is_(cls, error: Any) -> TypeGuard[ValidationError]:
+        return isinstance(error, ValidationError) or bool(
+            getattr(error, "_cordis_validation_error", False)
+        )
+
+
+def _issue_message(issue: Any) -> str:
+    if isinstance(issue, dict):
+        return str(issue.get("message", issue))
+    message = getattr(issue, "message", None)
+    return str(message if message is not None else issue)
+
+
+def _issue_path(issue: Any) -> Any:
+    if isinstance(issue, dict):
+        return issue.get("path")
+    return getattr(issue, "path", None)
+
+
+# 官方静态方法名为 ``is``：Python 语法中 ``is`` 是关键字，用 ``is_`` 暴露，
+# 同时通过 getattr 兼容 ``ValidationError.is(error)`` 写法。
+ValidationError._cordis_validation_error = True  # type: ignore[attr-defined]
+setattr(ValidationError, "is", ValidationError.is_)
+
 
 _SYMBOL_PREFIX = "_cordis_"
 _PROTO_ATTR = "__proto__"
 
-# Protocol symbols that map to Python dunder methods, so subclasses can simply
-# define e.g. ``__invoke__`` / ``__filter__`` and still satisfy the protocol.
-# 协议符号 -> dunder 方法名 的映射表（由 ``Service`` 等模块注册）。
+#: 协议符号 → Python dunder 方法名（由 :mod:`service` 注册）
 _PROTOCOL_METHODS: dict[_Symbol, str] = {}
 
 
 def register_protocol(symbol: _Symbol, attr: str) -> _Symbol:
-    """Declare that ``symbol`` is served by the ``attr`` dunder method.
-
-    声明「符号 ``symbol`` 由名为 ``attr`` 的 dunder 方法实现」。注册后，
-    ``get_symbol`` 在实例上找不到符号槽位时会回退到该方法。
-    """
+    """声明「符号 ``symbol`` 由名为 ``attr`` 的 dunder 方法实现」。"""
     _PROTOCOL_METHODS[symbol] = attr
     return symbol
 
 
 def _symbol_attr(symbol: _Symbol) -> str:
-    """符号对应的属性名：``cordis.tracker`` -> ``_cordis_cordis_tracker``。"""
     return _SYMBOL_PREFIX + symbol.name.replace(".", "_")
 
 
 def protocol_attr(symbol: _Symbol) -> str | None:
-    """查询符号注册的 dunder 方法名；未注册返回 ``None``。"""
+    """查询符号映射的 dunder 方法名；未注册返回 ``None``。"""
     return _PROTOCOL_METHODS.get(symbol)
 
 
 def set_symbol(value: Any, symbol: _Symbol, data: Any) -> Any:
-    """Port of ``obj[symbols.x] = data``.
-
-    写入符号槽位，优先级：
-    1. 对象自定义的 ``__set_symbol__``（如 ``Context`` / ``Service``）；
-    2. ``dict`` 直接用符号作键；
-    3. 已存在的符号属性直接覆盖；
-    4. 否则用 ``object.__setattr__`` 新建，失败则落到 ``__dict__``。
-    """
+    """Port of ``obj[symbols.x] = data``：写入符号槽位。"""
     custom = getattr(type(value), "__set_symbol__", None)
     if custom is not None:
         custom(value, symbol, data)
@@ -323,26 +340,18 @@ def set_symbol(value: Any, symbol: _Symbol, data: Any) -> Any:
     try:
         object.__setattr__(value, attr, data)
     except (AttributeError, TypeError):
-        # 内置类型（如某些 C 实现对象）无法挂属性时，退回到 __dict__
         if state is not None:
             state[attr] = data
     return value
 
 
 def get_symbol(value: Any, symbol: _Symbol, default: Any = None) -> Any:
-    """Read a symbol slot, walking the ``__proto__`` chain (prototype inherit).
-
-    读取符号槽位，查找顺序：
-    1. 对象自定义的 ``__get_symbol__``；
-    2. 沿 ``__proto__`` 原型链逐层向上查（含类属性表 ``vars(type(...))``）；
-    3. 协议 dunder 回退（见 :func:`register_protocol`）；
-    4. ``default``。
-    """
+    """Port of ``obj[symbols.x]``：读取符号槽位（沿原型链上溯，支持协议 dunder 回退）。"""
     custom = getattr(type(value), "__get_symbol__", None)
     if custom is not None:
         return custom(value, symbol, default)
     current = value
-    seen: set[int] = set()  # 防御循环原型链，避免死循环
+    seen: set[int] = set()
     while current is not None and id(current) not in seen:
         seen.add(id(current))
         if isinstance(current, dict):
@@ -356,7 +365,6 @@ def get_symbol(value: Any, symbol: _Symbol, default: Any = None) -> Any:
             if attr in vars(type(current)):
                 return vars(type(current))[attr]
         current = get_proto(current)
-    # 实例与原型链都没有实体槽位时，尝试协议 dunder（例如 __invoke__）
     protocol = protocol_attr(symbol)
     if protocol is not None:
         method = getattr(value, protocol, None)
@@ -371,7 +379,7 @@ def has_symbol(value: Any, symbol: _Symbol) -> bool:
 
 
 def get_proto(value: Any) -> Any:
-    """读取 ``__proto__`` 原型链接（dict 与普通对象两种存放方式）。"""
+    """读取 ``__proto__`` 原型链接。"""
     state = getattr(value, "__dict__", None)
     if state is not None and _PROTO_ATTR in state:
         return state[_PROTO_ATTR]
@@ -381,11 +389,7 @@ def get_proto(value: Any) -> Any:
 
 
 def set_proto(value: Any, prototype: Any) -> Any:
-    """Port of ``Object.create(prototype)`` prototype link.
-
-    建立「实例 → 原型」链接：``Context.extend`` 用它把子上下文挂到父上下文上，
-    从而使符号查找与 ``isolate`` 覆盖具有继承语义。
-    """
+    """建立「实例 → 原型」链接（对应 ``Object.create`` 的原型语义）。"""
     if isinstance(value, dict):
         value[_PROTO_ATTR] = prototype
         return value
@@ -396,60 +400,67 @@ def set_proto(value: Any, prototype: Any) -> Any:
 
 
 def create(prototype: Any = None) -> dict[str, Any]:
-    """``Object.create(proto)`` -> a dict carrying a ``__proto__`` link."""
+    """``Object.create(proto)`` → 带 ``__proto__`` 链接的字典。"""
     return {_PROTO_ATTR: prototype}
 
 
+def _has_own_symbol(value: Any, symbol: _Symbol) -> bool:
+    """判断符号是否为「自有」（不沿原型链），对应 ``Object.hasOwn``。"""
+    if isinstance(value, dict):
+        return symbol in value
+    state = getattr(value, "__dict__", None)
+    if state is not None:
+        local_symbols = state.get("_symbols")
+        if isinstance(local_symbols, dict) and symbol in local_symbols:
+            return True
+        if symbol in state:
+            return True
+        if _symbol_attr(symbol) in state:
+            return True
+    return _symbol_attr(symbol) in vars(type(value))
+
+
 def is_constructor(func: Any) -> bool:
-    """Port of TS ``isConstructor``.
-
-    The official code rejects arrow functions (no ``prototype``) and generator /
-    async-generator functions.  In Python only classes are constructors.
-
-    判定「插件是否以类/构造函数形式提供」：为真时会先实例化插件再调用其
-    ``init`` 方法（见 ``Fiber._run_plugin``）。
-    """
+    """Port of ``isConstructor``：Python 中只有类是构造器。"""
     return inspect.isclass(func)
 
 
 def is_object(value: Any) -> bool:
-    """Port of TS ``isObject``: objects and functions, not ``None``/scalars.
-
-    JS 中数组、函数、普通对象都算 object；这里排除 ``None``、布尔与数字、
-    字符串等标量，其余（含类实例、函数、列表、字典）均视为对象。
-    """
+    """Port of ``isObject``：排除 ``None`` 与标量，其余对象/函数/容器均视为对象。"""
     if value is None or value is True or value is False:
         return False
     return not isinstance(value, (str, bytes, int, float, complex))
 
 
+def is_nullable(value: Any) -> bool:
+    """Port of ``isNullable``：仅 ``None``。"""
+    return value is None
+
+
+def is_thenable(value: Any) -> TypeGuard[Awaitable[Any]]:
+    """是否为可等待对象（模拟 JS 的 thenable 探测）。"""
+    if not is_object(value):
+        return False
+    if inspect.isawaitable(value):
+        return True
+    await_method = getattr(type(value), "__await__", None)
+    return callable(await_method)
+
+
 class ProtoDict(dict[Any, Any]):
-    """Dict with a prototype link, emulating ``Object.create(parent)``.
-
-    Reads fall back to the prototype, writes stay local.  This is what makes
-    ``isolate``/``intercept`` layers behave like the official prototype chain:
-    later writes to the root layer remain visible to children.
-
-    读操作沿原型链回退、写操作只落在当前层——这正是 ``isolate``（隔离）与
-    ``intercept``（拦截）可实现「层叠覆盖」的关键：子层可以覆盖单项，而未覆盖的
-    项仍然读到底层之后的新值。
-    """
+    """带原型链接的字典（模拟 ``Object.create(parent)``）：读沿链回退，写只落本层。"""
 
     def __init__(
         self,
         mapping: dict[Any, Any] | None = None,
         proto: ProtoDict | None = None,
     ) -> None:
-        # Keep the convenient ``ProtoDict({...})`` form while allowing
-        # ``ProtoDict(proto=parent)`` to model ``Object.create(parent)``.
-        # 兼容两种写法：ProtoDict({...}) 与 ProtoDict(proto=parent)
         if isinstance(mapping, ProtoDict) and proto is None:
             proto = mapping
             mapping = None
         super().__init__(mapping or {})
         self.proto = proto
 
-    # reads walk the chain —— 以下读取操作都会沿链回退
     def get(self, key: Any, default: Any = None) -> Any:
         if dict.__contains__(self, key):
             return dict.__getitem__(self, key)
@@ -470,35 +481,21 @@ class ProtoDict(dict[Any, Any]):
         raise KeyError(key)
 
     def has_own(self, key: Any) -> bool:
-        """``Object.hasOwn``: only the local layer.
-
-        仅判断当前层（不沿链），对应 JS 的 ``Object.hasOwn``。
-        """
         return dict.__contains__(self, key)
 
     def own_keys(self) -> list[Any]:
-        """当前层的键（不含原型链）。"""
         return list(dict.keys(self))
 
     def own_items(self) -> list[tuple[Any, Any]]:
-        """当前层的键值对（不含原型链）。"""
         return list(dict.items(self))
 
     def chain(self) -> Iterator[ProtoDict]:
-        """Yield this layer and every prototype layer.
-
-        从当前层向上依次产出每一层，供合并配置/拦截时确定优先级。
-        """
         current: ProtoDict | None = self
         while current is not None:
             yield current
             current = current.proto
 
     def to_dict(self) -> dict[Any, Any]:
-        """Flatten the whole chain (prototypes first).
-
-        把整条链拍平成一个普通字典；先放入最底层，因此上层覆盖下层。
-        """
         result: dict[Any, Any] = {}
         for layer in reversed(list(self.chain())):
             result.update(dict.items(layer))
@@ -509,24 +506,13 @@ class ProtoDict(dict[Any, Any]):
 
 
 def create_proto_dict(mapping: dict[Any, Any] | None = None) -> ProtoDict:
-    """``createProtoDict`` 工厂函数（camelCase 别名见文件末尾）。"""
     return ProtoDict(mapping=mapping)
 
 
-def is_nullable(value: Any) -> bool:
-    """Port of cosmokit ``isNullable``: only the Python null value.
-
-    与 JS ``value == null``（null/undefined）对应：Python 只有 ``None``。
-    """
-    return value is None
-
-
 def get_property_descriptor(target: Any, prop: str) -> Any:
-    """Value of ``Reflect.getOwnPropertyDescriptor(...).value`` along the MRO.
+    """模拟 ``Reflect.getOwnPropertyDescriptor(...).value``（沿实例字典 / 类 MRO / 原型链）。
 
-    模拟 ``Reflect.getOwnPropertyDescriptor``：按「实例字典 → 类 MRO → 原型链 →
-    ``getattr`` 兜底」的顺序取值；``property`` 返回其 getter 函数，``staticmethod``
-    返回底层函数（保持未绑定，交由调用方决定是否传 receiver）。
+    ``property`` 返回其 getter 函数，``staticmethod`` / ``classmethod`` 返回原函数。
     """
     if isinstance(target, dict):
         return target.get(prop)
@@ -547,7 +533,6 @@ def get_property_descriptor(target: Any, prop: str) -> Any:
 
 
 def _descriptor_value(descriptor: Any) -> Any:
-    """把描述符还原为「可用值」：property → fget，静态/类方法 → 原函数。"""
     if isinstance(descriptor, property):
         return descriptor.fget
     if isinstance(descriptor, (staticmethod, classmethod)):
@@ -556,11 +541,7 @@ def _descriptor_value(descriptor: Any) -> Any:
 
 
 def join_prototype(proto1: Any, proto2: Any) -> Any:
-    """Port of TS ``joinPrototype``: chain ``proto1``'s prototype under ``proto2``.
-
-    把两条原型合并：``proto1`` 已有的成员优先，其余从 ``proto2`` 继承。
-    Python 中通过动态创建子类 ``(proto1, proto2)`` 近似实现（MRO 保证优先级）。
-    """
+    """Port of ``joinPrototype``：让 ``proto1`` 的成员优先、其余继承自 ``proto2``。"""
     if proto1 is None or proto1 is object:
         return proto2
     if not inspect.isclass(proto1) or not inspect.isclass(proto2):
@@ -570,33 +551,63 @@ def join_prototype(proto1: Any, proto2: Any) -> Any:
     try:
         return type("JoinedPrototype", (proto1, proto2), {"__module__": __name__})
     except TypeError:
-        # MRO 冲突（布局不兼容）时放弃合并，保留 proto1
         return proto1
 
 
 # ---------------------------------------------------------------------------
-# traceable —— 可追踪代理
+# traceable —— 追踪代理
 # ---------------------------------------------------------------------------
 
 
+def _lookup_descriptor(target: Any, name: str) -> tuple[bool, Any]:
+    """按「实例字典 → 类 MRO」查找属性或描述符（不触发 ``__getattr__`` / ``property``）。"""
+    state = getattr(target, "__dict__", None)
+    if isinstance(state, dict) and name in state:
+        return True, state[name]
+    for cls in type(target).__mro__:
+        descriptor = vars(cls).get(name, _MISSING)
+        if descriptor is not _MISSING:
+            return True, descriptor
+    return False, None
+
+
+def _raw_property_value(target: Any, name: str) -> Any:
+    """对应 ``Reflect.getOwnPropertyDescriptor(target, name)?.value``。"""
+    found, value = _lookup_descriptor(target, name)
+    if not found:
+        return _MISSING
+    if isinstance(value, property):
+        return _MISSING
+    if isinstance(value, (staticmethod, classmethod)):
+        return value.__func__
+    return value
+
+
+def get_use_site(ctx: Any) -> Any:
+    """Port of ``getUseSite``：shadow 上下文的使用点即其原型。"""
+    if isinstance(ctx, _TraceableProxy):
+        ctx = object.__getattribute__(ctx, "_trace_ctx")
+    if ctx is None:
+        return ctx
+    shadow = get_symbol(ctx, symbols.shadow, None)
+    if shadow is not None:
+        proto = get_proto(ctx)
+        return proto if proto is not None else ctx
+    return ctx
+
+
 class _TraceableProxy:
-    """Port of the ``Proxy`` returned by ``createTraceable``.
+    """Port of the ``Proxy`` returned by ``createTraceable``。
 
-    Python cannot intercept meta operations, so ``proxy.original`` yields the raw
-    object, ``proxy.caller`` the def site, ``proxy.receiver`` the receiver, and
-    ``tracker.property`` the use site.
+    约定（便于在 Python 中表达符号视图）：
 
-    追踪代理：包装一个「携带 tracker 的值」，在读取成员时补齐上下文信息，
-    官方通过 ``Proxy`` 元操作实现；Python 只能逐成员拦截，因此约定：
-
-    * ``proxy.original`` → 原始对象（脱掉代理）；
-    * ``proxy.caller``   → 定义点（def site）上下文；
-    * ``proxy.receiver`` → 当前代理自身（服务方法第一个参数）；
-    * ``proxy.<tracker.property>``（通常是 ``ctx``）→ 使用点（use site）上下文。
+    * ``proxy.original`` / ``get_symbol(proxy, symbols.original)`` → 被代理的原始对象；
+    * ``proxy.caller`` / ``symbols.caller`` → 定义点上下文（def site）；
+    * ``proxy.receiver`` → 代理自身；
+    * ``proxy.<tracker.property>``（通常是 ``ctx``）→ 使用点上下文（use site）。
     """
 
     def __init__(self, ctx: Any, value: Any, tracker: Tracker) -> None:
-        # 用 object.__setattr__ 绕过本类的 __setattr__，避免自我递归
         object.__setattr__(self, "_trace_value", value)
         object.__setattr__(self, "_trace_tracker", tracker)
         object.__setattr__(self, "_trace_ctx", ctx)
@@ -616,120 +627,143 @@ class _TraceableProxy:
 
     @property
     def _def_site(self) -> Any:
-        """定义点：优先取 ``symbols.shadow``（明确标记的定义上下文）。"""
-        shadow = get_symbol(self, symbols.shadow)
-        if shadow is not None:
-            return shadow
-        return object.__getattribute__(self, "_trace_ctx")
+        ctx = object.__getattribute__(self, "_trace_ctx")
+        if ctx is None:
+            return None
+        shadow = get_symbol(ctx, symbols.shadow, None)
+        return shadow if shadow is not None else ctx
 
     @property
     def _use_site(self) -> Any:
-        """使用点：调用方上下文，用于事件过滤与依赖归属判定。"""
-        ctx = object.__getattribute__(self, "_trace_ctx")
-        if isinstance(ctx, _TraceableProxy):
-            return object.__getattribute__(ctx, "_trace_ctx")
-        shadow = get_symbol(ctx, symbols.shadow)
-        if shadow is not None:
-            # shadow 上下文本身只是「定义点标记」，真正的使用点是它的原型（父上下文）
-            prototype = get_proto(ctx)
-            return prototype if prototype is not None else ctx
-        return ctx
+        return get_use_site(object.__getattribute__(self, "_trace_ctx"))
 
     def _shadow_for(self, target: Any) -> Any:
-        """为 ``target`` 构造一个带 ``symbols.shadow`` 标记的子上下文。
-
-        作用：把「调用发生在哪个上下文」固定下来，后续通过 ``tracker.property``
-        暴露给方法调用者（例如服务方法的第一个 ``ctx`` 参数）。
-        """
         tracker = object.__getattribute__(self, "_trace_tracker")
-        if not tracker.property:
+        prop = tracker.property
+        if not prop:
             return self
-        value = get_property_descriptor(target, tracker.property)
-        if value is None:
+        value = _raw_property_value(target, prop)
+        if value is _MISSING:
             return self
-        def_site = get_symbol(value, symbols.shadow) or value
-        ctx = object.__getattribute__(self, "_trace_ctx")
-        shadow = ctx.extend({symbols.shadow: def_site})
-        return with_prop(self, tracker.property, shadow)
+        shadow = get_symbol(value, symbols.shadow, None)
+        def_site = value if shadow is None else shadow
+        use_site = self._use_site
+        shadow_ctx = use_site.extend({symbols.shadow: def_site})
+        return with_prop(self, prop, shadow_ctx)
+
+    def _bound_method(self, func: Any, receiver: Any, ctx: Any) -> Callable[..., Any]:
+        def method(*args: Any, **kwargs: Any) -> Any:
+            result = func(receiver, *args, **kwargs)
+            return get_traceable(ctx, result)
+
+        return method
 
     def __getattr__(self, name: str) -> Any:
         if name.startswith("_trace_"):
             raise AttributeError(name)
         tracker = object.__getattribute__(self, "_trace_tracker")
         target = object.__getattribute__(self, "_trace_value")
-        # 四个内建视图：original / caller / receiver / tracker.property
         if name == "original":
             return target
         if name == "caller":
             return self._def_site
         if name == "receiver":
             return self
-        if name == tracker.property:
+        if tracker.property is not None and name == tracker.property:
             return self._use_site
 
         use_site = self._use_site
         associate = tracker.associate
         if associate:
-            # 形如 ``ctx['服务名.成员']``：转发到对应服务的已声明属性
-            props = getattr(getattr(use_site, "reflect", None), "props", None) or {}
-            dotted = f"{associate}.{name}"
+            services = get_symbol(use_site, symbols.services, None)
+            props = getattr(services, "props", None) or {}
+            dotted = f"{associate}:{name}"
             if dotted in props:
-                receiver = with_prop(self, symbols.receiver, self)
-                return use_site.get(dotted, receiver=receiver)
+                ctx = object.__getattribute__(self, "_trace_ctx")
+                return ctx._get_prop(dotted, self)
 
-        descriptor = _find_class_descriptor(target, name)
-        if inspect.isfunction(descriptor) and not tracker.no_shadow:
-            # 普通方法：包一层 shadow 方法，保证调用时能拿到正确的定义点
-            shadow = self._shadow_for(target)
-            return create_shadow_method(use_site, descriptor, self, shadow, shadow)
-        if isinstance(descriptor, staticmethod):
-            return create_shadow_method(
-                use_site,
-                descriptor.__func__,
-                self,
-                self,
-                None,
-            )
+        found, descriptor = _lookup_descriptor(target, name)
+        if found:
+            if isinstance(descriptor, property):
+                shadow = self._shadow_for(target)
+                inner_value = descriptor.__get__(shadow, type(target))
+                return self._trace_member(use_site, inner_value)
+            if isinstance(descriptor, staticmethod):
+                return descriptor.__func__
+            if isinstance(descriptor, classmethod):
+                return descriptor.__get__(None, type(target))
+            if inspect.isfunction(descriptor):
+                if tracker.no_shadow:
+                    return self._bound_method(descriptor, self, use_site)
+                shadow = self._shadow_for(target)
+                return self._bound_method(descriptor, shadow, use_site)
+            inner_value = descriptor
+        else:
+            try:
+                inner_value = getattr(target, name)
+            except AttributeError:
+                raise AttributeError(name) from None
 
-        # JS `Reflect.get` yields members already bound to the target; Python's
-        # descriptors return unbound functions, so instance access is preferred
-        # and the raw descriptor is only a fallback.
-        try:
-            inner_value = getattr(target, name)
-        except AttributeError:
-            inner_value = get_property_descriptor(target, name)
-            if inner_value is None:
-                raise
-        # 成员自身带 tracker 时，递归包装（如 ctx → ctx.logger → logger 实例）
-        inner_tracker = get_symbol(inner_value, symbols.tracker) if inner_value is not None else None
+        inner_tracker = (
+            get_symbol(inner_value, symbols.tracker, None)
+            if inner_value is not None
+            else None
+        )
         if inner_tracker is not None:
             return create_traceable(use_site, inner_value, inner_tracker)
-        if not tracker.no_shadow and callable(inner_value):
-            shadow = self._shadow_for(target)
-            return create_shadow_method(use_site, inner_value, self, shadow)
+        if callable(inner_value) and not found:
+            # 实例上挂的可调用对象：不注入 self，仅追踪返回值
+            return self._bound_method(lambda _self, *a, **k: inner_value(*a, **k), None, use_site)
+        return inner_value
+
+    @staticmethod
+    def _trace_member(use_site: Any, inner_value: Any) -> Any:
+        inner_tracker = (
+            get_symbol(inner_value, symbols.tracker, None)
+            if inner_value is not None
+            else None
+        )
+        if inner_tracker is not None:
+            return create_traceable(use_site, inner_value, inner_tracker)
         return inner_value
 
     def __get_symbol__(self, symbol: _Symbol, default: Any = None) -> Any:
-        """符号读取：四个特殊符号映射到代理视图，其余透传给原始对象。"""
         target = object.__getattribute__(self, "_trace_value")
-        if symbol == symbols.original:
+        if symbol is symbols.original:
             return target
-        if symbol == symbols.caller:
+        if symbol is symbols.caller:
             return self._def_site
-        if symbol == symbols.receiver:
+        if symbol is symbols.receiver:
             return self
         if symbol == symbols.tracker:
             return object.__getattribute__(self, "_trace_tracker")
+        protocol = protocol_attr(symbol)
+        if protocol is not None:
+            func = getattr(type(target), protocol, None)
+            if callable(func):
+                return lambda *args, **kwargs: func(self, *args, **kwargs)
         return get_symbol(target, symbol, default)
 
     def __set_symbol__(self, symbol: _Symbol, data: Any) -> None:
-        """符号写入：original/caller/receiver 为只读视图，其余写到原始对象上。"""
         if symbol in (symbols.original, symbols.caller, symbols.receiver):
             return
         set_symbol(object.__getattribute__(self, "_trace_value"), symbol, data)
 
     def __has_symbol__(self, symbol: _Symbol) -> bool:
-        return self.__get_symbol__(symbol, _MISSING) is not _MISSING
+        if symbol in (symbols.original, symbols.caller, symbols.receiver, symbols.tracker):
+            return True
+        return has_symbol(object.__getattribute__(self, "_trace_value"), symbol)
+
+    def __getitem__(self, name: Any) -> Any:
+        if isinstance(name, _Symbol):
+            return self.__get_symbol__(name)
+        return getattr(self, name)
+
+    def __setitem__(self, name: Any, value: Any) -> None:
+        if isinstance(name, _Symbol):
+            self.__set_symbol__(name, value)
+        else:
+            setattr(self, name, value)
 
     def __setattr__(self, name: str, value: Any) -> None:
         if name.startswith("_trace_"):
@@ -737,22 +771,26 @@ class _TraceableProxy:
             return
         tracker = object.__getattribute__(self, "_trace_tracker")
         target = object.__getattribute__(self, "_trace_value")
-        if name in ("original", "caller", tracker.property):
+        if name in ("original", "caller") or (tracker.property is not None and name == tracker.property):
             raise AttributeError(f'cannot set property "{name}"')
         use_site = self._use_site
         associate = tracker.associate
         if associate:
-            # 服务属性写入：走 ``ctx.set('服务名.成员', value)`` 的统一入口
-            props = getattr(getattr(use_site, "reflect", None), "props", None) or {}
-            dotted = f"{associate}.{name}"
+            services = get_symbol(use_site, symbols.services, None)
+            props = getattr(services, "props", None) or {}
+            dotted = f"{associate}:{name}"
             if dotted in props:
-                receiver = with_prop(self, symbols.receiver, self)
-                use_site.set(dotted, value, receiver=receiver)
+                ctx = object.__getattribute__(self, "_trace_ctx")
+                ctx._set_prop(dotted, value, self)
                 return
+        found, descriptor = _lookup_descriptor(target, name)
+        if found and isinstance(descriptor, property):
+            shadow = self._shadow_for(target)
+            descriptor.__set__(shadow, value)
+            return
         setattr(target, name, value)
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
-        """调用代理：按 tracker 决定 receiver，再交给 ``apply_traceable``。"""
         target = object.__getattribute__(self, "_trace_value")
         tracker = object.__getattribute__(self, "_trace_tracker")
         receiver = self if tracker.no_shadow else self._shadow_for(target)
@@ -764,99 +802,60 @@ class _TraceableProxy:
     def __eq__(self, other: object) -> bool:
         if self is other:
             return True
-        # 与原始对象视为相等，便于 ``ctx.foo is service`` 之类的判断
         return object.__getattribute__(self, "_trace_value") is other
 
     def __hash__(self) -> int:
         return id(object.__getattribute__(self, "_trace_value"))
 
 
-def _find_class_descriptor(target: Any, name: str) -> Any:
-    """沿 MRO 查找类属性描述符（不触发 ``__getattr__``）。"""
-    for cls in type(target).__mro__:
-        if name in vars(cls):
-            return vars(cls)[name]
-    return None
-
-
 def create_shadow_method(
     ctx: Any,
     value: Any,
-    outer: Any,
-    shadow: Any,
+    outer: Any = None,
+    shadow: Any = None,
     receiver: Any = _MISSING,
 ) -> Callable[..., Any]:
-    """Port of TS ``createShadowMethod``.
-
-    The official version swaps ``thisArg === outer`` with ``shadow`` via
-    ``Proxy.apply``.  Python has no dynamic ``this``, so this returns a wrapper
-    that forwards the call and traces the result.
-
-    参数:
-        ctx: 结果的追踪上下文（使用点）。
-        value: 原始函数。
-        outer: 代理自身（Python 版本未直接使用，保留以对齐签名）。
-        shadow: 定义点上下文（保留以对齐签名）。
-        receiver: 若给出则作为 ``self`` 显式传入（服务方法场景）。
-    """
+    """Port of ``createShadowMethod``：绑定 receiver 调用函数并追踪结果。"""
+    bound = shadow if receiver is _MISSING else receiver
 
     def shadow_method(*args: Any, **kwargs: Any) -> Any:
-        if receiver is _MISSING or receiver is None:
+        if bound is None or bound is _MISSING:
             result = value(*args, **kwargs)
         else:
-            result = value(receiver, *args, **kwargs)
+            result = value(bound, *args, **kwargs)
         return get_traceable(ctx, result)
 
     return shadow_method
 
 
 def get_traceable[ValueT](ctx: Any, value: ValueT) -> ValueT:
-    """把一个值按需包装成追踪代理；标量与无 tracker 的值原样返回。"""
+    """按需把值包装成追踪代理；标量与无 tracker 的值原样返回（对应 ``getTraceable``）。"""
     if not is_object(value):
         return value
     if isinstance(value, _TraceableProxy):
         return cast(ValueT, value)
     if _has_own_symbol(value, symbols.shadow):
-        # 已是 shadow 标记对象：返回其原型（即「真正的对象」）
         prototype = get_proto(value)
         return cast(ValueT, prototype if prototype is not None else value)
-    tracker = get_symbol(value, symbols.tracker)
+    tracker = get_symbol(value, symbols.tracker, None)
     if tracker is None:
         return value
     return create_traceable(ctx, value, tracker)
 
 
-def _has_own_symbol(value: Any, symbol: _Symbol) -> bool:
-    """判断符号是否为「自有」（不沿原型链），对应 ``Object.hasOwn``。"""
-    if isinstance(value, dict):
-        return symbol in value
-    state = getattr(value, "__dict__", None)
-    if state is not None:
-        # Context 把符号存在 ``_symbols`` 字典里，需单独检查
-        local_symbols = state.get("_symbols")
-        if isinstance(local_symbols, dict) and symbol in local_symbols:
-            return True
-        if symbol in state:
-            return True
-        if _symbol_attr(symbol) in state:
-            return True
-    return _symbol_attr(symbol) in vars(type(value))
-
-
 def create_traceable[ValueT](ctx: Any, value: ValueT, tracker: Tracker) -> ValueT:
-    """创建追踪代理（对应官方 ``createTraceable``）。"""
+    """创建追踪代理（对应 ``createTraceable``）。"""
     return cast(ValueT, _TraceableProxy(ctx, value, tracker))
 
 
 class _PropsProxy:
-    """Port of the ``withProps`` Proxy: redirect reads/writes for ``props`` keys.
+    """Port of the ``withProps`` Proxy：对 ``props`` 中的键读写落在 ``props`` 上。
 
-    属性覆盖代理：``props`` 中列出的键读写都落在临时映射上，其余透传给目标对象。
-    典型用途是把 ``symbols.receiver`` / ``symbols.shadow`` 之类「本次调用的上下文」
-    附加到对象上，而不污染对象本身。
+    ``props`` 可以是字典（临时覆盖层），也可以是服务对象（对应官方
+    ``withProps(receiver, service)``：服务实例上的成员优先于 ``target``）。
     """
 
-    def __init__(self, target: Any, props: dict[Any, Any]) -> None:
+    def __init__(self, target: Any, props: Any) -> None:
         object.__setattr__(self, "_props_target", target)
         object.__setattr__(self, "_props_map", props)
 
@@ -877,8 +876,8 @@ class _PropsProxy:
         if name.startswith("_props_"):
             raise AttributeError(name)
         props = object.__getattribute__(self, "_props_map")
-        if name != "constructor" and name in props:
-            return props[name]
+        if name != "constructor" and _props_contains(props, name):
+            return _props_get(props, name)
         return getattr(object.__getattribute__(self, "_props_target"), name)
 
     def __setattr__(self, name: str, value: Any) -> None:
@@ -886,48 +885,98 @@ class _PropsProxy:
             object.__setattr__(self, name, value)
             return
         props = object.__getattribute__(self, "_props_map")
-        if name != "constructor" and name in props:
-            props[name] = value
+        if name != "constructor" and _props_contains(props, name):
+            _props_set(props, name, value)
             return
         setattr(object.__getattribute__(self, "_props_target"), name, value)
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
-        return object.__getattribute__(self, "_props_target")(*args, **kwargs)
+        target = object.__getattribute__(self, "_props_target")
+        return target(*args, **kwargs)
 
     def __getitem__(self, name: Any) -> Any:
+        if isinstance(name, _Symbol):
+            return self.__get_symbol__(name)
         props = object.__getattribute__(self, "_props_map")
-        if name in props:
-            return props[name]
+        if _props_contains(props, name):
+            return _props_get(props, name)
         return object.__getattribute__(self, "_props_target")[name]
 
     def __setitem__(self, name: Any, value: Any) -> None:
+        if isinstance(name, _Symbol):
+            self.__set_symbol__(name, value)
+            return
         props = object.__getattribute__(self, "_props_map")
-        if name in props:
-            props[name] = value
+        if _props_contains(props, name):
+            _props_set(props, name, value)
             return
         object.__getattribute__(self, "_props_target")[name] = value
 
     def __get_symbol__(self, symbol: _Symbol, default: Any = None) -> Any:
         props = object.__getattribute__(self, "_props_map")
-        if symbol in props:
-            return props[symbol]
-        return get_symbol(object.__getattribute__(self, "_props_target"), symbol, default)
+        if _props_contains(props, symbol):
+            return _props_get(props, symbol)
+        target = object.__getattribute__(self, "_props_target")
+        protocol = protocol_attr(symbol)
+        if protocol is not None:
+            raw = _unwrap_target(target)
+            func = getattr(type(raw), protocol, None)
+            if callable(func):
+                return lambda *args, **kwargs: func(self, *args, **kwargs)
+        return get_symbol(target, symbol, default)
 
     def __set_symbol__(self, symbol: _Symbol, data: Any) -> None:
         props = object.__getattribute__(self, "_props_map")
-        if symbol in props:
-            props[symbol] = data
+        if _props_contains(props, symbol):
+            _props_set(props, symbol, data)
             return
         set_symbol(object.__getattribute__(self, "_props_target"), symbol, data)
 
     def __has_symbol__(self, symbol: _Symbol) -> bool:
         props = object.__getattribute__(self, "_props_map")
-        if symbol in props:
+        if _props_contains(props, symbol):
             return True
         return has_symbol(object.__getattribute__(self, "_props_target"), symbol)
 
     def __repr__(self) -> str:
         return repr(object.__getattribute__(self, "_props_target"))
+
+
+def _props_contains(props: Any, key: Any) -> bool:
+    if isinstance(props, dict):
+        return key in props
+    if isinstance(key, _Symbol):
+        return has_symbol(props, key)
+    try:
+        return hasattr(props, key)
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _props_get(props: Any, key: Any) -> Any:
+    if isinstance(props, dict):
+        return props[key]
+    if isinstance(key, _Symbol):
+        return get_symbol(props, key)
+    return getattr(props, key)
+
+
+def _props_set(props: Any, key: Any, value: Any) -> None:
+    if isinstance(props, dict):
+        props[key] = value
+    elif isinstance(key, _Symbol):
+        set_symbol(props, key, value)
+    else:
+        setattr(props, key, value)
+
+
+def _unwrap_target(value: Any) -> Any:
+    while isinstance(value, (_TraceableProxy, _PropsProxy)):
+        if isinstance(value, _TraceableProxy):
+            value = object.__getattribute__(value, "_trace_value")
+        else:
+            value = object.__getattribute__(value, "_props_target")
+    return value
 
 
 def with_props(target: Any, props: dict[Any, Any] | None = None) -> Any:
@@ -943,16 +992,10 @@ def with_prop(target: Any, prop: Any, value: Any) -> Any:
 
 
 def create_callable(name: str, proto: Any, tracker: Tracker) -> Any:
-    """Port of TS ``createCallable``: build a callable object carrying a tracker.
+    """Port of ``createCallable``：构造带有 tracker 的可调用对象。
 
-    ``proto`` behaves like ``Object.setPrototypeOf``: classes become bases so the
-    instance passes ``isinstance`` checks; dicts contribute members directly.
-
-    参数:
-        name: 可调用对象的 ``__name__``（也用作动态类名）。
-        proto: 原型来源：类 → 作为基类（保留 isinstance 语义）；
-            其他对象 → 继承其类型并复制实例字典；字典 → 直接补充成员。
-        tracker: 附加到新对象上的追踪器。
+    ``proto`` 相当于 ``Object.setPrototypeOf``：若为类则作为动态类的基类，
+    保留 ``isinstance`` 语义；若为实例则复制其字典。
     """
 
     bases: tuple[type, ...] = ()
@@ -962,8 +1005,7 @@ def create_callable(name: str, proto: Any, tracker: Tracker) -> Any:
     namespace: dict[str, Any] = {"__module__": __name__}
 
     def __call__(self: Any, *args: Any, **kwargs: Any) -> Any:
-        # 调用时以 caller（调用方上下文）为使用点创建追踪代理
-        ctx = get_symbol(self, symbols.caller) or getattr(self, "ctx", None)
+        ctx = getattr(self, "ctx", None)
         proxy = create_traceable(ctx, self, tracker)
         return apply_traceable(proxy, self, None, args, kwargs)
 
@@ -972,7 +1014,6 @@ def create_callable(name: str, proto: Any, tracker: Tracker) -> Any:
     if isinstance(proto, dict):
         namespace.update(proto)
 
-    # 动态类名必须是合法标识符，非法字符统一替换为下划线
     safe_name = "".join(ch if ch.isalnum() or ch == "_" else "_" for ch in name) or "Callable"
     if not bases and proto is not None and not inspect.isclass(proto):
         bases = (type(proto),)
@@ -991,31 +1032,26 @@ def apply_traceable(
     args: tuple[Any, ...],
     kwargs: dict[str, Any] | None = None,
 ) -> Any:
-    """Port of TS ``applyTraceable``: prefer the ``symbols.invoke`` protocol.
-
-    调用一个「可追踪值」，按优先级分派：
-    1. 类上定义的 ``__invoke__``（服务/工具类）；
-    2. 符号槽位 ``symbols.invoke``（且不是自身，避免递归）；
-    3. 直接调用原值。
-    """
-    invoke = get_symbol(value, symbols.invoke)
+    """Port of ``applyTraceable``：优先使用 ``symbols.invoke`` 协议。"""
+    kwargs = kwargs or {}
     raw_invoke = getattr(type(value), "__invoke__", None)
     if callable(raw_invoke):
-        # 传入既有代理作为 self，使 ``__invoke__`` 能读到 caller 上下文
-        return raw_invoke(proxy, *args, **(kwargs or {}))
+        return raw_invoke(proxy, *args, **kwargs)
+    invoke = get_symbol(value, symbols.invoke, None)
     if invoke is not None and invoke is not value:
-        return invoke(*args, **(kwargs or {}))
+        return invoke(*args, **kwargs)
     if kwargs:
         return value(*args, **kwargs)
     return value(*args)
 
 
-class StackInfo:
-    """Port of TS ``interface StackInfo``.
+# ---------------------------------------------------------------------------
+# errors / stacks —— 错误与长栈工具
+# ---------------------------------------------------------------------------
 
-    长栈（long stack）辅助信息：``offset`` 用于裁剪无关栈帧，``error`` 是占位
-    异常（生成栈快照用，不代表真实错误）。
-    """
+
+class StackInfo:
+    """Port of ``interface StackInfo``：长栈（long stack）辅助信息。"""
 
     __slots__ = ("error", "offset")
 
@@ -1024,82 +1060,283 @@ class StackInfo:
         self.error = error
 
 
+def _append_outer_note(reason: BaseException, outer: list[str]) -> None:
+    if not outer:
+        return
+    note = "Outer stack:\n" + "\n".join(line.rstrip("\n") for line in outer)
+    notes = getattr(reason, "__notes__", None)
+    if notes is None:
+        notes = []
+        try:
+            reason.__notes__ = notes  # type: ignore[attr-defined]
+        except (AttributeError, TypeError):
+            return
+    notes.append(note)
+
+
 def _handle_error(
     info: StackInfo,
     reason: BaseException,
-    get_outer_stack: Callable[[], list[str]],
+    get_stack: Callable[[], list[str]],
 ) -> NoReturn:
-    """Port of TS ``handleError``: append the outer stack (Python ``__notes__``).
-
-    把「外层栈快照」作为 note 追加到异常上（Python 3.11+ 的 ``__notes__`` 会在
-    traceback 中显示），从而近似 JS 的长栈错误链。
-    """
-    outer = get_outer_stack()
-    if outer:
-        note = "Outer stack:\n" + "\n".join(line.rstrip("\n") for line in outer)
-        notes = getattr(reason, "__notes__", None)
-        if notes is None:
-            notes = []
-            try:
-                reason.__notes__ = notes  # type: ignore[attr-defined]
-            except (AttributeError, TypeError):
-                notes = None
-        if notes is not None:
-            notes.append(note)
+    """Port of ``handleError``：把外层栈快照作为 note 附加到异常上。"""
+    _append_outer_note(reason, get_stack())
     raise reason
 
 
 def compose_error[ResultT](
     callback: Callable[[StackInfo], ResultT],
-    get_outer_stack: Callable[[], list[str]] | None = None,
+    get_stack: Callable[[], list[str]] | None = None,
 ) -> ResultT:
-    """Port of TS ``composeError``: long-stack enhancement for sync and async.
-
-    执行 ``callback`` 并统一做长栈增强：同步异常立即附加外层栈；返回可等待对象时
-    包装成协程，在 ``await`` 抛出异常时同样附加外层栈。
-    """
-    if get_outer_stack is None:
-        get_outer_stack = build_outer_stack()
+    """Port of ``composeError``：同步/异步统一附加外层栈。"""
+    if get_stack is None:
+        get_stack = build_stack()
     info = StackInfo(1, RuntimeError())
     try:
         result = callback(info)
     except BaseException as reason:
-        _handle_error(info, reason, get_outer_stack)
+        _handle_error(info, reason, get_stack)
         raise
-    if is_object(result) and hasattr(result, "__await__"):
+    if is_thenable(result):
         async_result = cast(Awaitable[Any], result)
 
         async def _await() -> Any:
             try:
                 return await async_result
             except BaseException as reason:
-                _handle_error(info, reason, get_outer_stack)
+                _handle_error(info, reason, get_stack)
                 raise
+
         return cast(ResultT, _await())
     return result
 
 
-def build_outer_stack(offset: int = 0) -> Callable[[], list[str]]:
-    """Port of TS ``buildOuterStack``: snapshot the stack for later splicing.
+def format_error(reason: Any, get_stack: Callable[[], list[str]] | None = None) -> BaseException:
+    """Port of ``formatError``：把非异常值包装成异常并附加外层栈。"""
+    if isinstance(reason, BaseException):
+        return reason
+    if isinstance(reason, _Symbol):
+        message = str(reason)
+    else:
+        message = str(reason)
+    error = RuntimeError(message)
+    if get_stack is not None:
+        _append_outer_note(error, get_stack())
+    return error
 
-    在创建时抓取当前调用栈快照，返回一个「取快照」的闭包；后续出错时调用闭包即可
-    把外层栈信息附加到异常上（跨异步边界仍然有效）。
-    """
+
+def build_stack(offset: int = 0) -> Callable[[], list[str]]:
+    """Port of ``buildStack``：在当前调用点抓取栈快照，返回取栈闭包。"""
     stack = traceback.format_stack()
 
-    def get_outer_stack() -> list[str]:
-        # 跳过 build_outer_stack 自身及调用方的前几帧，避免噪音
-        return stack[3 + offset:] if len(stack) > 3 + offset else []
+    def get_stack() -> list[str]:
+        return stack[3 + offset :] if len(stack) > 3 + offset else []
 
-    return get_outer_stack
+    return get_stack
 
 
-# camelCase aliases, matching the official export names
-# 与官方导出名一致的 camelCase 别名，便于对照 TS 文档/源码使用
+# ``getOuterStack`` 的更名兼容别名
+build_outer_stack = build_stack
+
+
+class SuppressedError(Exception):
+    """Port of ``SuppressedError``：清理阶段多个错误折叠为一个。
+
+    ``error`` 为最后捕获的错误，``suppressed`` 为此前累积的错误（可能仍是
+    :class:`SuppressedError`）。
+    """
+
+    def __init__(self, error: Any, suppressed: Any, message: str = "An error was suppressed during disposal") -> None:
+        super().__init__(message)
+        self.error = error
+        self.suppressed = suppressed
+
+
+def try_awaitable(
+    callback: Callable[[], Any],
+    resolve: Callable[[Any], Any],
+    reject: Callable[[BaseException], Any] | None = None,
+) -> Any:
+    """Port of ``tryAwaitable``：同步回调同步结算，可等待结果则转为协程链。
+
+    返回 ``resolve(value)`` 的结果（同步路径），或一个可等待对象（异步路径）；
+    抛出的异常交给 ``reject``（未提供 ``reject`` 时原样抛出）。
+    """
+    try:
+        value = callback()
+        if is_thenable(value):
+            async def _settle() -> Any:
+                try:
+                    resolved = await value
+                except BaseException as error:
+                    if reject is None:
+                        raise
+                    return reject(error)
+                return resolve(resolved)
+
+            return _settle()
+    except BaseException as error:
+        if reject is None:
+            raise
+        return reject(error)
+    return resolve(value)
+
+
+# ---------------------------------------------------------------------------
+# async helpers —— Promise 语义的 Python 模拟
+# ---------------------------------------------------------------------------
+
+
+class Deferred:
+    """Promise-with-resolvers 等价物：可 await，也可由外部 ``resolve`` / ``reject``。"""
+
+    __slots__ = ("_state", "_value", "_waiters")
+
+    def __init__(self) -> None:
+        self._state = 0  # 0 pending / 1 fulfilled / 2 rejected
+        self._value: Any = None
+        self._waiters: list[asyncio.Future[Any]] = []
+
+    @property
+    def done(self) -> bool:
+        return self._state != 0
+
+    def resolve(self, value: Any = None) -> None:
+        if self._state != 0:
+            return
+        self._state = 1
+        self._value = value
+        for waiter in self._waiters:
+            if not waiter.done():
+                waiter.set_result(value)
+        self._waiters.clear()
+
+    def reject(self, error: BaseException) -> None:
+        if self._state != 0:
+            return
+        self._state = 2
+        self._value = error
+        for waiter in self._waiters:
+            if not waiter.done():
+                waiter.set_exception(error)
+        self._waiters.clear()
+
+    async def _wait(self) -> Any:
+        if self._state == 1:
+            return self._value
+        if self._state == 2:
+            raise self._value
+        future: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
+        self._waiters.append(future)
+        try:
+            return await future
+        finally:
+            if future in self._waiters:
+                self._waiters.remove(future)
+
+    def __await__(self) -> Any:
+        return self._wait().__await__()
+
+    def __repr__(self) -> str:
+        return f"Deferred(state={self._state})"
+
+
+class Completed:
+    """已结算结果的伪任务（无事件循环时同步跑完的协程用它承载结果）。"""
+
+    __slots__ = ("_error", "_value")
+
+    def __init__(self, value: Any = None, error: BaseException | None = None) -> None:
+        self._value = value
+        self._error = error
+
+    @property
+    def done(self) -> bool:
+        return True
+
+    def result(self) -> Any:
+        if self._error is not None:
+            raise self._error
+        return self._value
+
+    def exception(self) -> BaseException | None:
+        return self._error
+
+    def __await__(self) -> Any:
+        if self._error is not None:
+            raise self._error
+        return self._value
+        yield  # pragma: no cover - makes this an awaitable generator
+
+    def __repr__(self) -> str:
+        return f"Completed(value={self._value!r}, error={self._error!r})"
+
+
+async def _coerce(awaitable: Awaitable[Any]) -> Any:
+    return await awaitable
+
+
+def spawn(awaitable: Awaitable[Any]) -> asyncio.Task[Any] | Completed:
+    """调度协程，模拟 JS Promise 的微任务调度。
+
+    * 有运行中的事件循环：创建真实 Task，``await`` 它即等待完成；
+    * 没有事件循环：新建临时循环把协程及其派生的所有任务跑到底，返回
+      :class:`Completed`，使同步调用方也能继续。
+    """
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return _run_and_drain(awaitable)
+    return asyncio.ensure_future(awaitable)
+
+
+def _run_and_drain(main: Awaitable[Any]) -> Completed:
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+    try:
+        task = loop.create_task(_coerce(main))
+        value: Any = None
+        error: BaseException | None = None
+        for _ in range(10000):
+            pending = [item for item in asyncio.all_tasks(loop) if not item.done()]
+            if not pending:
+                break
+            loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
+        if task.cancelled():
+            error = asyncio.CancelledError()
+        else:
+            error = task.exception()
+            if error is None:
+                value = task.result()
+        return Completed(value, error)
+    finally:
+        try:
+            loop.run_until_complete(loop.shutdown_asyncgens())
+        except Exception:  # noqa: BLE001, S110
+            pass
+        asyncio.set_event_loop(None)
+        loop.close()
+
+
+def consume_failure(task: asyncio.Task[Any]) -> None:
+    """取走任务异常并丢弃，避免「Task exception was never retrieved」告警。"""
+    if not task.cancelled():
+        task.exception()
+
+
+async def maybe_await(value: Any) -> Any:
+    """等待可等待值直到得到普通结果。"""
+    while is_thenable(value):
+        value = await value
+    return value
+
+
+# camelCase aliases
 isConstructor = is_constructor
 joinPrototype = join_prototype
 isObject = is_object
 isNullable = is_nullable
+isThenable = is_thenable
 getPropertyDescriptor = get_property_descriptor
 getTraceable = get_traceable
 createTraceable = create_traceable
@@ -1109,9 +1346,14 @@ createShadowMethod = create_shadow_method
 createCallable = create_callable
 applyTraceable = apply_traceable
 composeError = compose_error
-buildOuterStack = build_outer_stack
+formatError = format_error
+tryAwaitable = try_awaitable
+buildStack = build_stack
+buildOuterStack = build_stack
+getUseSite = get_use_site
 hasSymbol = has_symbol
 setSymbol = set_symbol
 getSymbol = get_symbol
 setProto = set_proto
 getProto = get_proto
+createProtoDict = create_proto_dict

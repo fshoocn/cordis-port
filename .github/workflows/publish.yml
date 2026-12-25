@@ -97,7 +97,7 @@ jobs:
 
           async def main():
               ctx = Context()
-              await ctx.plugin(P)
+              await ctx.use(P)
               assert ctx.svc.v == 42
               seen = []
               ctx.on("e", lambda x: seen.append(x))

@@ -98,7 +98,7 @@ jobs:
         run: |
           python - <<'PY'
           import asyncio
-          from cordis_port import Context, Service
+          from cordis_port import Context, FiberState, Service
 
 
           class Counter(Service):
@@ -124,10 +124,11 @@ jobs:
           async def main():
               ctx = Context()
 
-              # 插件加载
-              fiber = ctx.plugin(Provider)
+              # 组件加载
+              fiber = ctx.use(Provider)
               await fiber
-              assert fiber.get_state().name == "ACTIVE"
+              assert fiber.state == FiberState.ACTIVE
+              assert fiber.snapshot.state == FiberState.ACTIVE
 
               # 服务访问
               assert ctx.counter.inc() == 1
@@ -144,7 +145,7 @@ jobs:
                   def init(self):
                       injected.append(self.ctx.counter.n)
 
-              await ctx.plugin(Consumer)
+              await ctx.use(Consumer)
               assert injected == [1], injected
 
               # 五种事件派发
@@ -175,12 +176,11 @@ jobs:
                       self.ctx.on("t", lambda: None)
                       return lambda: cleaned.append("done")
 
-              lf = ctx.plugin(Lifecycle)
+              lf = ctx.use(Lifecycle)
               await lf
-              r = lf.dispose()
-              if hasattr(r, "__await__"):
-                  await r
+              await lf.dispose()
               assert cleaned == ["done"], cleaned
+              assert lf.state == FiberState.DISPOSED
 
               print("冒烟测试全部通过")
 

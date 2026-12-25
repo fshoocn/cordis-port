@@ -5,67 +5,77 @@ module), with camelCase aliases kept alongside the Pythonic names.
 
 中文说明
 --------
-``common.cordis_port`` 是 cordiverse/cordis（TS 版）核心包 ``packages/core`` 的
-Python 移植，实现了「插件化 + 依赖注入 + 事件总线」的运行时框架。
+``cordis_port`` 是 cordiverse/cordis（TS 版）核心包 ``packages/core`` 的 Python
+移植，实现了「组件化 + 依赖注入 + 事件总线」的运行时框架。
 
 模块结构（对应官方同名文件）：
 
 =========================  ================================================
 模块                        职责
 =========================  ================================================
-:mod:`~common.cordis_port.context`    ``Context``：插件门面（服务访问入口）
-:mod:`~common.cordis_port.fiber`      ``Fiber``：插件生命周期与副作用调度
-:mod:`~common.cordis_port.registry`   插件注册表与 ``@Inject`` 依赖声明
-:mod:`~common.cordis_port.reflect`    服务仓库与属性访问路由（依赖注入核心）
-:mod:`~common.cordis_port.events`     事件总线（五种派发模式）
-:mod:`~common.cordis_port.logger`     日志服务与格式化/导出
-:mod:`~common.cordis_port.service`    服务基类
-:mod:`~common.cordis_port.utils`      基础设施（符号、原型链、追踪代理）
+:mod:`~cordis_port.context`    ``Context``：插件门面（服务访问入口）
+:mod:`~cordis_port.fiber`      ``Fiber``：组件生命周期、副作用与任务调度
+:mod:`~cordis_port.component`  组件注册表、``@Inject`` 与 ``Component``
+:mod:`~cordis_port.reflect`    ``ServiceRegistry``：服务仓库与属性访问路由
+:mod:`~cordis_port.events`     ``EventEmitter``：事件总线
+:mod:`~cordis_port.service`    ``Service`` 基类
+:mod:`~cordis_port.utils`      基础设施（符号、追踪代理、错误工具）
+:mod:`~cordis_port.logger`     ``LoggerService`` / ``Logger``（上游 ``@cordisjs/logger``）
 =========================  ================================================
-
-本包同时导出两套命名：Python 风格的 ``snake_case`` 与官方 TS 的 ``camelCase``
-别名，二者指向同一对象，方便对照官方文档使用。
 
 最简用法::
 
-    from common.cordis_port import Context
+    from cordis_port import Context
 
     ctx = Context()
-
-    class MyPlugin:
-        inject = ["logger"]          # 声明依赖 logger
-
-        def __init__(self, ctx, config):
-            self.ctx = ctx
-
-        def init(self):
-            self.ctx.logger.info("plugin loaded")
-
-    await ctx.plugin(MyPlugin, {"foo": 1})
+    fiber = ctx.use(lambda ctx, config: print("loaded", config), {"foo": 1})
+    await fiber
 """
 
+from .component import (
+    Component,
+    ComponentRegistry,
+    ComponentRuntime,
+    Inject,
+    InjectMap,
+    InjectSpec,
+    PluginCallback,
+    PluginConfig,
+    PluginLike,
+    PluginRuntime,
+    Runtime,
+    is_applicable,
+    resolve_inject,
+)
 from .context import Context, is_context
 from .events import (
+    AggregateError,
     EventDispatchError,
+    EventEmitter,
+    EventEmitterOptions,
     EventName,
     EventOptions,
     EventOptionsInput,
-    EventsService,
     Hook,
-    is_bailed,
+    forward_internal,
 )
 from .fiber import (
+    AbortController,
+    AbortSignal,
     AsyncEffect,
-    CordisError,
     Disposable,
     Effect,
     EffectMeta,
+    EffectMetadata,
     EffectRunner,
+    EffectWrapper,
     Fiber,
+    FiberError,
+    FiberSnapshot,
     FiberState,
     SyncEffect,
-    ValidationError,
-    resolve_config,
+    UpdateSupersededError,
+    drain,
 )
 from .logger import (
     Exporter,
@@ -80,6 +90,7 @@ from .logger import (
     c16,
     c256,
     default_formatters,
+    expand_error,
     is_aggregate_error,
 )
 from .reflect import (
@@ -87,66 +98,72 @@ from .reflect import (
     AccessorOptions,
     AccessorSetter,
     Impl,
+    Namespace,
     Property,
     PropertyAccessor,
-    ReflectService,
+    ServiceRegistry,
     enhance_error,
     is_special_property,
     locate,
 )
-from .registry import (
-    Inject,
-    InjectEntry,
-    InjectSpec,
-    PluginBase,
-    PluginCallback,
-    PluginConfig,
-    PluginIntercept,
-    PluginLike,
-    PluginProvide,
-    PluginRuntime,
-    RegistryService,
-    Runtime,
-    StandardSchemaV1,
-    resolve_inject,
+from .service import (
+    Service,
+    is_service_instance,
+    merge_intercept_config,
+    resolve_intercept_config,
 )
-from .service import Service, is_service_instance
 from .utils import (
+    Completed,
+    Deferred,
     DisposableList,
     ProtoDict,
     StackInfo,
+    SuppressedError,
     Tracker,
+    ValidationError,
     apply_traceable,
     build_outer_stack,
+    build_stack,
     compose_error,
+    consume_failure,
     create,
     create_callable,
     create_proto_dict,
     create_traceable,
+    format_error,
     get_property_descriptor,
     get_proto,
     get_symbol,
     get_traceable,
+    get_use_site,
     has_symbol,
     is_constructor,
     is_nullable,
     is_object,
+    is_thenable,
     join_prototype,
-    register_protocol,
+    maybe_await,
     service_symbol,
     set_proto,
     set_symbol,
+    spawn,
     symbols,
+    try_awaitable,
     with_prop,
     with_props,
 )
 
+# 兼容旧名称（上游重命名前的模块/类名）
+ReflectService = ServiceRegistry
+RegistryService = ComponentRegistry
+EventsService = EventEmitter
+
 # camelCase aliases for the JS API
-# 为对齐官方 JS API 而保留的 camelCase 别名（与 utils 中的定义一致）
 isConstructor = is_constructor
 joinPrototype = join_prototype
 isObject = is_object
 isNullable = is_nullable
+isThenable = is_thenable
 getPropertyDescriptor = get_property_descriptor
 getTraceable = get_traceable
 createTraceable = create_traceable
@@ -155,49 +172,82 @@ withProp = with_prop
 createCallable = create_callable
 applyTraceable = apply_traceable
 composeError = compose_error
+formatError = format_error
+tryAwaitable = try_awaitable
+buildStack = build_stack
 buildOuterStack = build_outer_stack
+getUseSite = get_use_site
 createProtoDict = create_proto_dict
 hasSymbol = has_symbol
 setSymbol = set_symbol
 getSymbol = get_symbol
 setProto = set_proto
 getProto = get_proto
-resolveConfig = resolve_config
 resolveInject = resolve_inject
-isBailed = is_bailed
 isSpecialProperty = is_special_property
 enhanceError = enhance_error
 isAggregateError = is_aggregate_error
 isServiceInstance = is_service_instance
 isContext = is_context
+isApplicable = is_applicable
+forwardInternal = forward_internal
+mergeInterceptConfig = merge_intercept_config
+resolveInterceptConfig = resolve_intercept_config
+expandError = expand_error
+maybeAwait = maybe_await
 
-__all__ = [
-    # 类型与协议（@dataclass / TypedDict / Protocol 等）
-    "AccessorGetter",
-    "AccessorOptions",
-    "AccessorSetter",
-    "AsyncEffect",
+__all__ = [  # noqa: RUF022
+    # component
+    "Component",
+    "ComponentRegistry",
+    "ComponentRuntime",
+    "Inject",
+    "InjectMap",
+    "InjectSpec",
+    "PluginCallback",
+    "PluginConfig",
+    "PluginLike",
+    "PluginRuntime",
+    "Runtime",
+    "is_applicable",
+    "isApplicable",
+    "resolve_inject",
+    "resolveInject",
+    # context
     "Context",
-    "CordisError",
-    "Disposable",
-    "DisposableList",
-    "Effect",
-    "EffectMeta",
-    "EffectRunner",
+    "is_context",
+    "isContext",
+    # events
+    "AggregateError",
     "EventDispatchError",
+    "EventEmitter",
+    "EventEmitterOptions",
     "EventName",
     "EventOptions",
     "EventOptionsInput",
-    "EventsService",
-    "Exporter",
-    "Fiber",
-    "FiberState",
-    "Formatter",
     "Hook",
-    "Impl",
-    "Inject",
-    "InjectEntry",
-    "InjectSpec",
+    "forward_internal",
+    "forwardInternal",
+    # fiber
+    "AbortController",
+    "AbortSignal",
+    "AsyncEffect",
+    "Disposable",
+    "Effect",
+    "EffectMeta",
+    "EffectMetadata",
+    "EffectRunner",
+    "EffectWrapper",
+    "Fiber",
+    "FiberError",
+    "FiberSnapshot",
+    "FiberState",
+    "SyncEffect",
+    "UpdateSupersededError",
+    "drain",
+    # logger
+    "Exporter",
+    "Formatter",
     "Logger",
     "LoggerIntercept",
     "LoggerLevel",
@@ -205,85 +255,101 @@ __all__ = [
     "LoggerService",
     "LoggerType",
     "Message",
-    "PluginBase",
-    "PluginCallback",
-    "PluginConfig",
-    "PluginIntercept",
-    "PluginLike",
-    "PluginProvide",
-    "PluginRuntime",
-    "Property",
-    "PropertyAccessor",
-    "ProtoDict",
-    "ReflectService",
-    "RegistryService",
-    "Runtime",
-    "Service",
-    "StackInfo",
-    "StandardSchemaV1",
-    "SyncEffect",
-    "Tracker",
-    "ValidationError",
-    "applyTraceable",
-    "apply_traceable",
-    "buildOuterStack",
-    "build_outer_stack",
     "c16",
     "c256",
-    "composeError",
-    "compose_error",
-    "create",
-    "createCallable",
-    "createProtoDict",
-    "createTraceable",
-    "create_callable",
-    "create_proto_dict",
-    "create_traceable",
     "default_formatters",
-    "enhanceError",
+    "expand_error",
+    "expandError",
+    "is_aggregate_error",
+    "isAggregateError",
+    # reflect
+    "AccessorGetter",
+    "AccessorOptions",
+    "AccessorSetter",
+    "Impl",
+    "Namespace",
+    "Property",
+    "PropertyAccessor",
+    "ServiceRegistry",
     "enhance_error",
-    "getPropertyDescriptor",
-    "getProto",
-    "getSymbol",
-    "getTraceable",
+    "enhanceError",
+    "is_special_property",
+    "isSpecialProperty",
+    "locate",
+    # service
+    "Service",
+    "is_service_instance",
+    "isServiceInstance",
+    "merge_intercept_config",
+    "mergeInterceptConfig",
+    "resolve_intercept_config",
+    "resolveInterceptConfig",
+    # 兼容旧名称
+    "ReflectService",
+    "RegistryService",
+    "EventsService",
+    # utils
+    "Completed",
+    "Deferred",
+    "DisposableList",
+    "ProtoDict",
+    "StackInfo",
+    "SuppressedError",
+    "Tracker",
+    "ValidationError",
+    "apply_traceable",
+    "applyTraceable",
+    "build_outer_stack",
+    "build_stack",
+    "buildOuterStack",
+    "buildStack",
+    "compose_error",
+    "composeError",
+    "consume_failure",
+    "create",
+    "create_callable",
+    "createCallable",
+    "create_proto_dict",
+    "createProtoDict",
+    "create_traceable",
+    "createTraceable",
+    "format_error",
+    "formatError",
     "get_property_descriptor",
     "get_proto",
     "get_symbol",
     "get_traceable",
-    "hasSymbol",
+    "get_use_site",
+    "getPropertyDescriptor",
+    "getProto",
+    "getSymbol",
+    "getTraceable",
+    "getUseSite",
     "has_symbol",
-    "isAggregateError",
-    "isBailed",
-    "isConstructor",
-    "isContext",
-    "isNullable",
-    "isObject",
-    "isServiceInstance",
-    "isSpecialProperty",
-    "is_aggregate_error",
-    "is_bailed",
+    "hasSymbol",
     "is_constructor",
-    "is_context",
     "is_nullable",
     "is_object",
-    "is_service_instance",
-    "is_special_property",
-    "joinPrototype",
+    "is_thenable",
+    "isConstructor",
+    "isNullable",
+    "isObject",
+    "isThenable",
     "join_prototype",
-    "locate",
-    "register_protocol",
-    "resolveConfig",
-    "resolveInject",
-    "resolve_config",
-    "resolve_inject",
+    "joinPrototype",
+    "maybe_await",
+    "maybeAwait",
     "service_symbol",
-    "setProto",
-    "setSymbol",
     "set_proto",
     "set_symbol",
+    "setProto",
+    "setSymbol",
+    "spawn",
     "symbols",
-    "withProp",
-    "withProps",
+    "try_awaitable",
+    "tryAwaitable",
     "with_prop",
     "with_props",
+    "withProp",
+    "withProps",
 ]
